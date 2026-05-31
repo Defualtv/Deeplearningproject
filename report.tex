@@ -1,0 +1,231 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage[hidelinks]{hyperref}
+
+\title{Efficient Compression of 3D Gaussian Splatting Representations\\
+       Using Learned Sparse Dictionaries}
+\author{Gabriel Badarny \and Ahmad Khalifa\\
+        \small Deep Learning (0510725501), Tel Aviv University}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+3D Gaussian Splatting (3DGS) achieves state-of-the-art real-time novel-view
+synthesis but stores millions of per-Gaussian parameters, producing very large
+scene files. Self-Organizing Gaussian Grids (SOGS) reduce this footprint by
+sorting the Gaussians into smooth 2D attribute grids that can be compressed with
+off-the-shelf image codecs such as JPEG~XL. In this project we ask whether a
+\emph{learned}, scene-adaptive representation can improve on a fixed transform
+codec. We extend the SOGS grid representation with a K-SVD-style overcomplete
+dictionary, learned directly on the attribute grids and approximated efficiently
+with online (mini-batch) dictionary learning, and we encode each grid patch with
+a small number of sparse coefficients. We compare this learned sparse codec
+against a standard JPEG baseline on the released, pre-trained SOGS scenes,
+measuring the trade-off between compressed size and reconstruction quality
+(PSNR/SSIM). Our pipeline is built directly on top of the official SOGS
+codebase: reconstructed grids are written back in the repository's native format
+so that the official CUDA renderer can be used to obtain rendered-view metrics
+on GPU hardware.
+\end{abstract}
+
+\section{Introduction}
+3D Gaussian Splatting~\cite{kerbl2023} represents a scene as a large set of
+anisotropic 3D Gaussians, each carrying a position, opacity, anisotropic scale,
+rotation, and view-dependent colour (spherical-harmonic) coefficients. Optimised
+to reproduce a set of input views, the representation renders in real time with
+quality competitive with neural radiance fields, but a trained scene easily
+occupies hundreds of megabytes, which hampers storage and transmission.
+
+Morgenstern et~al.~\cite{morgenstern2024} observe that, although the set of
+Gaussians is unordered, it can be \emph{permuted} so that neighbouring entries in
+a 2D grid have similar parameters. Their Self-Organizing Gaussian Grids (SOGS)
+method sorts the Gaussians with a parallel linear-assignment sorting algorithm so
+that each attribute becomes a smooth, image-like 2D grid, after which standard
+image compression (JPEG~XL in their final pipeline) yields a $20$--$40\times$
+reduction over vanilla 3DGS at comparable quality. Crucially, SOGS turns the 3DGS
+compression problem into an \emph{image} compression problem.
+
+This observation motivates our extension. JPEG and JPEG~XL rely on fixed
+transforms (DCT-like bases). Sparse-coding theory~\cite{aharon2006} shows that an
+\emph{overcomplete dictionary learned from the data itself} can represent
+image patches more compactly than a fixed basis, by letting each patch be a
+sparse linear combination of a few learned atoms. The K-SVD
+algorithm~\cite{aharon2006} learns such a dictionary by alternating between sparse
+coding (e.g.\ Orthogonal Matching Pursuit) and atom updates. Because exact K-SVD
+is expensive on the large grids produced by SOGS, we use the closely related
+online dictionary-learning formulation~\cite{mairal2009} (scikit-learn's
+\texttt{MiniBatchDictionaryLearning}) as an efficient approximation.
+
+Our contributions are: (i) a CUDA-free tool-chain that reads the released SOGS
+attribute grids, re-compresses them, and writes them back in the repository's
+native format for rendering; (ii) a standard per-channel JPEG baseline on the
+grids; (iii) a learned sparse (K-SVD-style) codec parameterised by the number of
+dictionary atoms and the per-patch sparsity; and (iv) a quantitative comparison
+of the size/quality trade-off of the two codecs.
+
+\section{Methodology}
+
+\subsection{Grid representation}
+A pre-trained SOGS scene stores one 2D grid per Gaussian attribute. After the
+Gaussians are pruned to a square count $N=L^2$, each attribute is reshaped into an
+$L\times L\times C$ grid, where the channel count $C$ is $3$ for position
+(\texttt{\_xyz}), $3$ for the DC colour term (\texttt{\_features\_dc}), $3$ for
+scale (\texttt{\_scaling}), $4$ for the rotation quaternion
+(\texttt{\_rotation}), and $1$ for opacity (\texttt{\_opacity}); with spherical
+harmonics enabled an additional $45$-channel \texttt{\_features\_rest} grid is
+present. We experiment on the released without-SH scenes, for which
+$L\approx 471$ for the synthetic objects. We read the grids back into
+floating-point arrays directly from the stored \texttt{.jxl} files, independently
+of the CUDA pipeline.
+
+\subsection{Compression ratio}
+For both codecs we report the compression ratio with respect to the raw,
+uncompressed grids stored as 32-bit floats,
+\begin{equation}
+  R = \frac{\text{raw float32 grid size}}{\text{compressed payload size}},
+\end{equation}
+together with the absolute payload size in megabytes. Counting the payload (and
+not a lossless carrier file, see below) keeps the reported sizes faithful to what
+each codec actually transmits.
+
+\subsection{JPEG baseline}
+JPEG supports only one- or three-channel 8-bit images, whereas the SOGS grids
+have $1$, $3$, or $4$ floating-point channels. We therefore treat every channel
+independently: each channel is min--max normalised to $[0,255]$, encoded as an
+8-bit grayscale JPEG at a chosen quality level $q$, decoded, and rescaled. The
+payload comprises the JPEG byte streams plus two float side values (min, max) per
+channel. Sweeping $q$ traces a rate--distortion curve.
+
+\subsection{Learned sparse (K-SVD) codec}
+For each attribute we normalise every channel to $[0,1]$, split it into
+non-overlapping $p\times p$ patches ($p=8$), and stack the flattened patches into
+a training matrix. We learn an overcomplete dictionary of $K$ atoms with online
+dictionary learning, then encode every patch with Orthogonal Matching Pursuit
+constrained to at most $S$ non-zero coefficients. The patch reconstructions
+$\hat{x}=D\alpha$ are de-tiled and de-normalised. Both $K$ (\texttt{--n\_atoms})
+and $S$ (\texttt{--sparsity}) are command-line arguments, which lets us sweep
+operating points: larger $K$ or $S$ improve fidelity at the cost of size. The
+estimated payload models the learned dictionary as float16 atoms
+($K\cdot p^2 \cdot 2$ bytes), and each non-zero coefficient as an atom index
+($\lceil\log_2 K\rceil$ bits) plus a quantised value (16 bits), with per-channel
+min/max as side information.
+
+\subsection{Rendering and evaluation}
+Two complementary quality measures are used. The \emph{grid-domain} PSNR and SSIM
+compare the original and reconstructed 2D grids and can be computed on any
+machine; they act as a fast proxy for fidelity. The \emph{rendered} PSNR and SSIM
+follow the official SOGS evaluation exactly: the reconstructed grids are written
+back as a scene the repository can decompress
+(\texttt{compression/decompress.py}), the test views are rendered with the CUDA
+differentiable rasterizer (\texttt{render.py}), and metrics are computed with
+\texttt{metrics.py}. Because the rasterizer requires an NVIDIA GPU, the rendered
+evaluation is executed on GPU hardware via the provided \texttt{render\_eval.py}
+hook; the results reported here use the grid-domain proxy.
+
+\section{Results}
+We evaluate three synthetic SOGS scenes (\texttt{chair}, \texttt{drums},
+\texttt{mic}). For JPEG we sweep the quality level; for the learned codec we fix
+the dictionary size at $K=256$ atoms and sweep the sparsity level $S$.
+Table~\ref{tab:summary} reports the mean size, compression ratio, and
+reconstruction quality across the three scenes at each operating point.
+Figure~\ref{fig:aggregate} shows the corresponding rate--distortion curves
+averaged over the scenes, and Figure~\ref{fig:perscene} shows the per-scene
+trade-offs.
+
+\begin{table}[h]
+  \centering
+  \caption{Mean size, compression ratio, and grid-domain reconstruction quality
+           across the three test scenes at each operating point.}
+  \label{tab:summary}
+  \input{results/summary_table.tex}
+\end{table}
+
+\begin{figure}[h]
+  \centering
+  \includegraphics[width=\textwidth]{results/tradeoff_aggregate.png}
+  \caption{Compression vs.\ quality, averaged across the three scenes. Left:
+           PSNR vs.\ size; right: SSIM vs.\ size. Up-and-to-the-left is better.}
+  \label{fig:aggregate}
+\end{figure}
+
+\begin{figure}[h]
+  \centering
+  \begin{subfigure}{\textwidth}
+    \includegraphics[width=\textwidth]{results/tradeoff_chair.png}
+  \end{subfigure}\\[2pt]
+  \begin{subfigure}{\textwidth}
+    \includegraphics[width=\textwidth]{results/tradeoff_drums.png}
+  \end{subfigure}\\[2pt]
+  \begin{subfigure}{\textwidth}
+    \includegraphics[width=\textwidth]{results/tradeoff_mic.png}
+  \end{subfigure}
+  \caption{Per-scene compression vs.\ quality trade-offs for \texttt{chair},
+           \texttt{drums}, and \texttt{mic}.}
+  \label{fig:perscene}
+\end{figure}
+
+\paragraph{Discussion.}
+Across the tested operating points the per-channel JPEG baseline provides a
+strong rate--distortion curve on these grids: at a comparable payload size it
+attains higher grid-domain PSNR/SSIM than the learned sparse codec with $K=256$
+atoms. We attribute this to several factors. First, the SOGS grids are already
+extremely smooth by construction (the sorting step explicitly minimises local
+variation), which is exactly the regime in which DCT-based coders excel and in
+which there is little residual structure left for a learned dictionary to exploit.
+Second, our payload model charges the learned codec for transmitting the
+dictionary, which is amortised poorly on a single scene. Third, mixing attributes
+with very different statistics (e.g.\ the heavily skewed \texttt{\_scaling} grid)
+into fixed-size patches is sub-optimal. These observations suggest concrete
+directions in which a learned codec could become competitive: sharing a single
+dictionary across many scenes (amortising its cost), entropy-coding the
+coefficients, and using attribute-specific patch sizes.
+
+\section{Conclusion}
+We implemented a complete, reproducible pipeline that re-compresses
+Self-Organizing Gaussian Grids with two codecs --- a standard per-channel JPEG
+baseline and a learned K-SVD-style sparse dictionary codec --- and that feeds the
+reconstructions back into the official SOGS renderer for GPU-side evaluation.
+On the smooth attribute grids produced by SOGS, the fixed-transform JPEG baseline
+remains a strong competitor, and our single-scene learned dictionary does not
+beat it under a faithful payload accounting. The negative result is itself
+informative: it isolates dictionary amortisation and coefficient entropy coding
+as the levers that a learned 3DGS-grid codec must pull to surpass classical image
+compression. All scripts accept the dictionary size and sparsity as parameters,
+making these extensions straightforward to explore.
+
+\begin{thebibliography}{9}
+\bibitem{kerbl2023}
+B.~Kerbl, G.~Kopanas, T.~Leimk\"uhler, and G.~Drettakis,
+``3D Gaussian Splatting for Real-Time Radiance Field Rendering,''
+\emph{ACM Transactions on Graphics}, vol.~42, no.~4, 2023.
+
+\bibitem{morgenstern2024}
+W.~Morgenstern, F.~Barthel, A.~Hilsmann, and P.~Eisert,
+``Compact 3D Scene Representation via Self-Organizing Gaussian Grids,''
+in \emph{European Conference on Computer Vision (ECCV)}, pp.~18--34,
+Springer, 2024.
+
+\bibitem{aharon2006}
+M.~Aharon, M.~Elad, and A.~Bruckstein,
+``K-SVD: An Algorithm for Designing Overcomplete Dictionaries for Sparse
+Representation,'' \emph{IEEE Transactions on Signal Processing}, vol.~54,
+no.~11, pp.~4311--4322, 2006.
+
+\bibitem{mairal2009}
+J.~Mairal, F.~Bach, J.~Ponce, and G.~Sapiro,
+``Online Dictionary Learning for Sparse Coding,''
+in \emph{International Conference on Machine Learning (ICML)}, 2009.
+\end{thebibliography}
+
+\end{document}

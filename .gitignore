@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+data/results_SOGS_ECCV/
+data/*.zip
+results/
+Self-Organizing-Gaussians/results/
+
+report.html
+Project_Proposal.pdf
+
+*.log
+*.tmp
+*.bak
